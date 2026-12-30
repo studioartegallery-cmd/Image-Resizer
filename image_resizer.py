@@ -1,4 +1,4 @@
-# Revision 1.5
+# Revision 1.6
 """Image Resizer: save a smaller or larger copy of an image next to the original."""
 
 import io
@@ -7,12 +7,12 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFileDialog, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QMessageBox, QPushButton, QRadioButton, QVBoxLayout,
-    QWidget,
+    QApplication, QButtonGroup, QComboBox, QFileDialog, QGridLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QRadioButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 SIZES = (1600, 1280, 1024, 800, 640, 480, 320, 160)  # longer side, in pixels
@@ -29,6 +29,9 @@ MODEL_PATH = (Path.home() / ".local/share/image-resizer/models"
               / "RealESRGAN_x4plus.pth")
 TILE = 512     # the image goes through the graphics card in squares this big
 OVERLAP = 32   # extra border around each square, so that no seams show
+# PNG files above this many pixels are compressed less, to save time.
+BIG_PNG = 4_000_000
+OPEN_FILTER = "Images (*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif)"
 
 
 def load_image(path):
@@ -210,7 +213,8 @@ def encode(image, source_format, target_format, long_side,
 
     options = {
         "JPEG": {"quality": 85 if scale <= 1 else 95, "optimize": True},
-        "PNG": {"optimize": True},
+        "PNG": ({"optimize": True} if size[0] * size[1] <= BIG_PNG
+                else {"compress_level": 4}),
         "WEBP": {"quality": 85 if scale <= 1 else 95},
         "TIFF": {"compression": "tiff_deflate"},
     }.get(fmt, {})
@@ -221,12 +225,16 @@ def encode(image, source_format, target_format, long_side,
     return size, buffer.getvalue()
 
 
-def save_copy(original, data, suffix, tag="_S"):
-    """Write data as name_S.ext (then _S_2, _S_3...) without overwriting."""
+def save_copy(original, data, suffix, tag="_S", folder=None):
+    """Write data as name_S.ext (then _S_2, _S_3...) without overwriting.
+
+    The copy goes into folder, or next to the original if there is none.
+    """
+    folder = folder or original.parent
     number = 1
     while True:
         tail = tag if number == 1 else f"{tag}_{number}"
-        target = original.with_name(f"{original.stem}{tail}{suffix}")
+        target = folder / f"{original.stem}{tail}{suffix}"
         try:
             file = target.open("xb")
         except FileExistsError:
@@ -247,15 +255,40 @@ def readable(byte_count):
     return f"{byte_count / 1_000_000:.2f} MB"
 
 
+def to_qimage(image):
+    """Return a copy of a Pillow image that Qt can draw."""
+    if image.mode.startswith("I;16") or image.mode in ("I", "F"):
+        image = to_8_bit(image)
+    rgba = image.convert("RGBA")
+    return QImage(
+        rgba.tobytes(), rgba.width, rgba.height, rgba.width * 4,
+        QImage.Format.Format_RGBA8888,
+    ).copy()
+
+
+def decode(data):
+    """Open the bytes of a copy made here, however many pixels it has."""
+    limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = None  # the limit guards against unknown files
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            return image
+    finally:
+        Image.MAX_IMAGE_PIXELS = limit
+
+
 class Worker(QThread):
     """Resize in the background, so that the window stays responsive."""
 
     progress = Signal(str)
-    done = Signal(object, object)  # (size, data) or None, then error or None
+    done = Signal(object, object)  # result or None, then error or None
 
-    def __init__(self, parent, *arguments):
+    def __init__(self, parent, image, source_format, target_format,
+                 long_side, upscaler):
         super().__init__(parent)
-        self.arguments = arguments
+        self.arguments = (image, source_format, target_format, long_side,
+                          upscaler)
 
     def report(self, text):
         if self.isInterruptionRequested():
@@ -264,76 +297,241 @@ class Worker(QThread):
 
     def run(self):
         try:
-            result = encode(*self.arguments, progress=self.report)
+            image = self.arguments[0]
+            size, data = encode(*self.arguments, progress=self.report)
+            self.report("Preparing the comparison…")
+            # Show the file as it will be saved, including JPEG losses.
+            after = to_qimage(decode(data))
+            faithful = to_qimage(
+                image.resize(size, Image.Resampling.LANCZOS))
+            self.report("Done")
         except Exception as error:
             self.done.emit(None, error)
         else:
-            self.done.emit(result, None)
+            self.done.emit((size, data, after, faithful), None)
+
+
+class View:
+    """Zoom and position, shared by the two pictures."""
+
+    def __init__(self):
+        self.panels = []
+        self.reference = (1, 1)  # pixel size that "100%" refers to
+        self.fit()
+
+    def fit(self):
+        self.zoom = None  # screen pixels per reference pixel; None fits
+        self.center = QPointF(0.5, 0.5)  # as a fraction of the picture
+        self.redraw()
+
+    def scale(self, panel):
+        """Return widget units per reference pixel."""
+        if self.zoom is None:
+            width, height = self.reference
+            return min(panel.width() / width, panel.height() / height)
+        return self.zoom / panel.devicePixelRatioF()
+
+    def target(self, panel):
+        """Return where the whole picture lies, in widget coordinates."""
+        scale = self.scale(panel)
+        width, height = (side * scale for side in self.reference)
+        return QRectF(
+            panel.width() / 2 - self.center.x() * width,
+            panel.height() / 2 - self.center.y() * height,
+            width, height,
+        )
+
+    def zoom_by(self, factor, panel, anchor=None):
+        """Zoom, keeping the point under anchor where it is."""
+        anchor = anchor or QPointF(panel.width() / 2, panel.height() / 2)
+        before = self.target(panel)
+        x = (anchor.x() - before.x()) / before.width()
+        y = (anchor.y() - before.y()) / before.height()
+        current = self.scale(panel) * panel.devicePixelRatioF()
+        self.zoom = min(max(current * factor, 0.02), 32)
+        after = self.target(panel)
+        self.center = QPointF(
+            self.center.x() + (after.x() + x * after.width()
+                               - anchor.x()) / after.width(),
+            self.center.y() + (after.y() + y * after.height()
+                               - anchor.y()) / after.height(),
+        )
+        self.limit()
+
+    def move(self, delta, panel):
+        target = self.target(panel)
+        self.center -= QPointF(delta.x() / target.width(),
+                               delta.y() / target.height())
+        self.limit()
+
+    def limit(self):
+        self.center = QPointF(min(max(self.center.x(), 0), 1),
+                              min(max(self.center.y(), 0), 1))
+        self.redraw()
+
+    def redraw(self):
+        for panel in self.panels:
+            panel.update()
+
+
+class Panel(QWidget):
+    """One of the two pictures."""
+
+    def __init__(self, view, placeholder):
+        super().__init__()
+        self.view = view
+        view.panels.append(self)
+        self.placeholder = placeholder
+        self.image = None
+        self.small = None  # smoothly reduced copy, to avoid jagged edges
+        self.drag = None
+        self.setMinimumSize(320, 240)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Expanding)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def show_image(self, image):
+        self.image = image
+        self.small = None
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(45, 45, 45))
+        if self.image is None:
+            painter.setPen(QColor(170, 170, 170))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                             self.placeholder)
+            return
+        target = self.view.target(self)
+        image = self.image
+        wanted = target.size() * self.devicePixelRatioF()
+        if wanted.width() < image.width():
+            size = wanted.toSize()
+            if self.small is None or self.small.size() != size:
+                self.small = image.scaled(
+                    size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation)
+            image = self.small
+        # Enlarged pixels are left square, to show what is really there.
+        visible = target.intersected(QRectF(self.rect()))
+        x_ratio = image.width() / target.width()
+        y_ratio = image.height() / target.height()
+        source = QRectF(
+            (visible.x() - target.x()) * x_ratio,
+            (visible.y() - target.y()) * y_ratio,
+            visible.width() * x_ratio, visible.height() * y_ratio,
+        )
+        painter.drawImage(visible, image, source)
+
+    def wheelEvent(self, event):
+        if self.image is not None and event.angleDelta().y():
+            self.view.zoom_by(1.25 ** (event.angleDelta().y() / 120),
+                              self, event.position())
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.drag = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self.drag is not None:
+            self.view.move(event.position() - self.drag, self)
+            self.drag = event.position()
+
+    def mouseReleaseEvent(self, event):
+        self.drag = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
 
 
 class Window(QWidget):
     def __init__(self, path):
         super().__init__()
-        self.path = path
-        self.image, self.format = load_image(path)
-        self.data = None
-        self.long_side = None
-        self.target_format = None
-        self.sharp = False
         self.upscaler = Upscaler()
         self.worker = None
         self.closing = False
-        self.setWindowTitle(f"Image Resizer: {path.name}")
+        self.folder = None  # chosen destination; None follows the original
+        self.view = View()
+        self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
 
-        preview = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
-        thumbnail = self.image.convert("RGBA")
-        thumbnail.thumbnail((480, 360))
-        pixels = QImage(
-            thumbnail.tobytes(), thumbnail.width, thumbnail.height,
-            thumbnail.width * 4, QImage.Format.Format_RGBA8888,
-        )
-        preview.setPixmap(QPixmap.fromImage(pixels))
-        layout.addWidget(preview)
+        # Open and zoom.
+        bar = QHBoxLayout()
+        self.open_button = QPushButton("Open…")
+        self.open_button.clicked.connect(self.ask_for_image)
+        bar.addWidget(self.open_button)
+        bar.addStretch()
+        for label, action in (
+            ("Fit", self.view.fit),
+            ("100%", self.actual_size),
+            ("−", lambda: self.view.zoom_by(0.8, self.after)),
+            ("+", lambda: self.view.zoom_by(1.25, self.after)),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _, a=action: a())
+            bar.addWidget(button)
+        layout.addLayout(bar)
 
-        width, height = self.image.size
-        layout.addWidget(QLabel(
-            f"Original: {width} × {height}, {readable(path.stat().st_size)}",
-            alignment=Qt.AlignmentFlag.AlignCenter,
-        ))
+        # The two pictures.
+        pictures = QGridLayout()
+        self.left_choice = QComboBox()
+        self.left_choice.addItems(["Original", "Faithful (Lanczos)"])
+        self.left_choice.currentIndexChanged.connect(self.show_left)
+        pictures.addWidget(self.left_choice, 0, 0,
+                           Qt.AlignmentFlag.AlignHCenter)
+        pictures.addWidget(QLabel("Result"), 0, 1,
+                           Qt.AlignmentFlag.AlignHCenter)
+        self.before = Panel(self.view, "No image")
+        self.after = Panel(self.view, "Choose a size to see the result")
+        pictures.addWidget(self.before, 1, 0)
+        pictures.addWidget(self.after, 1, 1)
+        pictures.setColumnStretch(0, 1)
+        pictures.setColumnStretch(1, 1)
+        layout.addLayout(pictures, stretch=1)
+
+        self.original_label = QLabel()
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        status = QHBoxLayout()
+        status.addWidget(self.original_label, 1)
+        status.addWidget(self.info, 1)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.cancel)
+        self.cancel_button.setEnabled(False)
+        status.addWidget(self.cancel_button)
+        layout.addLayout(status)
 
         # Everything that must be locked while a resize is running.
         self.controls = QWidget()
-        controls = QVBoxLayout(self.controls)
+        controls = QHBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.controls)
         self.group = QButtonGroup(self)
 
         smaller_box = QGroupBox("Smaller")
         grid = QGridLayout(smaller_box)
+        self.smaller_buttons = []
         for index, long_side in enumerate(SIZES):
-            button = self.size_button(
-                f"{long_side} px", long_side,
-                long_side <= max(self.image.size),
-            )
+            button = self.size_button(f"{long_side} px", long_side, None)
+            self.smaller_buttons.append((button, long_side))
             grid.addWidget(button, index // 4, index % 4)
         controls.addWidget(smaller_box)
 
         larger_box = QGroupBox("Larger")
         larger = QVBoxLayout(larger_box)
         row = QHBoxLayout()
+        self.larger_buttons = []
         for factor in FACTORS:
-            long_side = max(self.image.size) * factor
-            row.addWidget(self.size_button(
-                f"{factor}×", long_side, long_side <= MAX_SIDE,
-            ))
+            button = self.size_button(f"{factor}×", None, factor)
+            self.larger_buttons.append((button, factor))
+            row.addWidget(button)
         larger.addLayout(row)
         methods = QHBoxLayout()
-        faithful = QRadioButton("Faithful (Lanczos)")
-        faithful.setChecked(True)
-        faithful.clicked.connect(lambda: self.use_sharp(False))
-        methods.addWidget(faithful)
+        self.faithful = QRadioButton("Faithful (Lanczos)")
+        self.faithful.setChecked(True)
+        self.faithful.clicked.connect(lambda: self.use_sharp(False))
+        methods.addWidget(self.faithful)
         sharp = QRadioButton("Sharp (AI model)")
         sharp.clicked.connect(lambda: self.use_sharp(True))
         methods.addWidget(sharp)
@@ -348,33 +546,110 @@ class Window(QWidget):
 
         convert_box = QGroupBox("Convert to")
         row = QHBoxLayout(convert_box)
+        self.conversions = []
         for label, target_format in CONVERSIONS:
             option = QRadioButton(label)
-            option.setChecked(target_format is None)
             option.clicked.connect(
                 lambda _, f=target_format: self.convert_to(f)
             )
+            self.conversions.append(option)
             row.addWidget(option)
         controls.addWidget(convert_box)
 
-        self.info = QLabel(
-            "Choose a size", alignment=Qt.AlignmentFlag.AlignCenter
-        )
-        self.info.setWordWrap(True)
-        layout.addWidget(self.info)
-
+        # Destination and Save.
+        destination = QHBoxLayout()
+        destination.addWidget(QLabel("Save to:"))
+        self.folder_line = QLineEdit(readOnly=True)
+        destination.addWidget(self.folder_line, 1)
+        self.folder_note = QLabel("Not the original's folder")
+        self.folder_note.setStyleSheet("color: #d97706; font-weight: bold")
+        destination.addWidget(self.folder_note)
+        self.browse_button = QPushButton("Browse…")
+        self.browse_button.clicked.connect(self.browse)
+        destination.addWidget(self.browse_button)
+        self.same_button = QPushButton("Same as original")
+        self.same_button.clicked.connect(lambda: self.set_folder(None))
+        destination.addWidget(self.same_button)
         self.save_button = QPushButton("Save")
-        self.save_button.setEnabled(False)
         self.save_button.clicked.connect(self.save)
-        layout.addWidget(self.save_button)
+        destination.addWidget(self.save_button)
+        layout.addLayout(destination)
 
-    def size_button(self, label, long_side, enabled):
+        self.open_image(path)
+
+    def size_button(self, label, long_side, factor):
         button = QPushButton(label)
         button.setCheckable(True)
-        button.setEnabled(enabled)
-        button.clicked.connect(lambda: self.choose(long_side))
+        button.clicked.connect(lambda: self.choose(
+            long_side or max(self.image.size) * factor))
         self.group.addButton(button)
         return button
+
+    def ask_for_image(self):
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Open image", str(self.path.parent), OPEN_FILTER)
+        if not name:
+            return  # keep the current image
+        self.try_open(Path(name))
+
+    def try_open(self, path):
+        try:
+            self.open_image(path.resolve())
+        except Exception as error:
+            QMessageBox.critical(self, "Image Resizer",
+                                 f"Cannot open: {error}")
+
+    def open_image(self, path):
+        """Start over with another image; the destination stays."""
+        image, fmt = load_image(path)
+        picture = to_qimage(image)
+        size_on_disk = path.stat().st_size
+        self.path, self.image, self.format = path, image, fmt
+        self.original = picture
+        self.upscaler.source = self.upscaler.result = None
+        self.long_side = None
+        self.target_format = None
+        self.sharp = False
+
+        longest = max(image.size)
+        self.group.setExclusive(False)
+        for button in self.group.buttons():
+            button.setChecked(False)
+        self.group.setExclusive(True)
+        for button, long_side in self.smaller_buttons:
+            button.setEnabled(long_side <= longest)
+        for button, factor in self.larger_buttons:
+            button.setEnabled(longest * factor <= MAX_SIDE)
+        self.faithful.setChecked(True)
+        self.conversions[0].setChecked(True)
+
+        self.setWindowTitle(f"Image Resizer: {path.name}")
+        self.original_label.setText(
+            f"Original: {image.width} × {image.height}, "
+            f"{readable(size_on_disk)}")
+        self.info.setText("Choose a size")
+        self.clear_result()
+        self.view.fit()
+        self.set_folder(self.folder)
+
+    def clear_result(self):
+        self.data = None
+        self.faithful_picture = None
+        self.save_button.setEnabled(False)
+        self.left_choice.setCurrentIndex(0)
+        self.left_choice.setEnabled(False)
+        self.view.reference = self.image.size
+        self.before.show_image(self.original)
+        self.after.show_image(None)
+
+    def show_left(self, index):
+        picture = self.faithful_picture if index else self.original
+        if picture is not None:
+            self.before.show_image(picture)
+
+    def actual_size(self):
+        self.view.zoom = 1
+        self.view.redraw()
 
     def choose(self, long_side):
         self.long_side = long_side
@@ -390,10 +665,18 @@ class Window(QWidget):
         if self.long_side and self.long_side > max(self.image.size):
             self.update_preview()
 
+    def busy(self, busy):
+        for widget in (self.controls, self.open_button, self.browse_button,
+                       self.same_button):
+            widget.setEnabled(not busy)
+        self.cancel_button.setEnabled(busy)
+        if not busy:
+            self.same_button.setEnabled(self.folder is not None)
+
     def update_preview(self):
         self.data = None
         self.save_button.setEnabled(False)
-        self.controls.setEnabled(False)
+        self.busy(True)
         self.info.setText("Working…")
         self.worker = Worker(
             self, self.image, self.format, self.target_format, self.long_side,
@@ -403,6 +686,12 @@ class Window(QWidget):
         self.worker.done.connect(self.preview_ready)
         self.worker.start()
 
+    def cancel(self):
+        if self.worker:
+            self.worker.requestInterruption()
+            self.cancel_button.setEnabled(False)
+            self.info.setText("Stopping…")
+
     def preview_ready(self, result, error):
         self.worker.wait()
         self.worker.deleteLater()
@@ -410,35 +699,81 @@ class Window(QWidget):
         if self.closing:
             self.close()
             return
-        self.controls.setEnabled(True)
+        self.busy(False)
         if error:
-            self.info.setText(f"Could not resize: {error}")
+            self.clear_result()
+            self.group.setExclusive(False)
+            for button in self.group.buttons():
+                button.setChecked(False)
+            self.group.setExclusive(True)
+            self.long_side = None
+            self.info.setText(
+                "Cancelled" if isinstance(error, Cancelled)
+                else f"Could not resize: {error}")
             return
-        (width, height), self.data = result
-        self.info.setText(f"{width} × {height}, {readable(len(self.data))}")
+        (width, height), self.data, after, self.faithful_picture = result
+        self.view.reference = (width, height)
+        self.left_choice.setEnabled(True)
+        self.show_left(self.left_choice.currentIndex())
+        self.after.show_image(after)
+        self.info.setText(
+            f"Result: {width} × {height}, {readable(len(self.data))}")
         self.save_button.setEnabled(True)
 
-    def closeEvent(self, event):
-        if self.worker:
-            # Stop after the current part, then close.
-            self.closing = True
-            self.worker.requestInterruption()
-            self.info.setText("Stopping…")
-            event.ignore()
-        else:
-            event.accept()
+    def browse(self):
+        name = QFileDialog.getExistingDirectory(
+            self, "Destination folder",
+            str(self.folder or self.path.parent))
+        if name:
+            self.set_folder(Path(name))
+
+    def set_folder(self, folder):
+        """Use folder until the app is closed; None follows the original."""
+        if folder is not None and not folder.is_dir():
+            self.info.setText(
+                f"{folder} is not available: saving next to the original")
+            folder = None
+        self.folder = folder
+        self.folder_line.setText(str(folder or self.path.parent))
+        self.folder_note.setVisible(
+            folder is not None and folder.resolve() != self.path.parent)
+        self.same_button.setEnabled(folder is not None)
+        self.save_button.setEnabled(self.data is not None)
 
     def save(self):
+        if self.folder is not None and not self.folder.is_dir():
+            # For example, a drive that was unplugged. Let the user look
+            # at the new destination before pressing Save again.
+            self.set_folder(self.folder)
+            return
         suffix = self.path.suffix
         if self.target_format not in (None, self.format):
             suffix = EXTENSIONS[self.target_format]
         tag = "_L" if self.long_side > max(self.image.size) else "_S"
         try:
-            save_copy(self.path, self.data, suffix, tag)
+            target = save_copy(self.path, self.data, suffix, tag, self.folder)
         except OSError as error:
             QMessageBox.critical(self, "Image Resizer", f"Not saved: {error}")
             return
-        self.close()
+        self.save_button.setEnabled(False)  # until something changes
+        self.info.setText(f"Saved as {target.name}")
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls()
+        if not self.worker and urls and urls[0].isLocalFile():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        self.try_open(Path(event.mimeData().urls()[0].toLocalFile()))
+
+    def closeEvent(self, event):
+        if self.worker:
+            # Stop after the current part, then close.
+            self.closing = True
+            self.cancel()
+            event.ignore()
+        else:
+            event.accept()
 
 
 def main():
@@ -451,9 +786,7 @@ def main():
         name = arguments[0]
     else:
         name, _ = QFileDialog.getOpenFileName(
-            None, "Open image", str(Path.home()),
-            "Images (*.jpg *.jpeg *.png *.webp *.tif *.tiff *.bmp *.gif)",
-        )
+            None, "Open image", str(Path.home()), OPEN_FILTER)
     if not name:
         return 0
     try:
@@ -461,7 +794,7 @@ def main():
     except Exception as error:
         QMessageBox.critical(None, "Image Resizer", f"Cannot open: {error}")
         return 1
-    window.show()
+    window.showMaximized()
     return app.exec()
 
 

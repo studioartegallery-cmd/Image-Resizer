@@ -1,10 +1,10 @@
 # Image Resizer
 
-A small desktop app that saves a smaller or larger copy of an image next to the original. The original file is never changed.
+A small desktop app that saves a smaller or larger copy of an image, after letting you compare it with the original. The original file is never changed.
 
 ## Scope
 
-Image Resizer is for quick, one-image-at-a-time resizing on your own computer: pick an image, pick a size, save. Images are processed locally and are not uploaded anywhere.
+Image Resizer is for quick, one-image-at-a-time resizing on your own computer: pick an image, pick a size, compare, save. Images are processed locally and are not uploaded anywhere.
 
 It is not an image editor, and it does not process folders or batches.
 
@@ -18,7 +18,16 @@ It is not an image editor, and it does not process folders or batches.
 - Reads JPEG, PNG, WebP, TIFF, BMP and GIF (first frame only for animations).
 - Reduced copies are named `name_S`, enlarged copies `name_L`. Existing files are not overwritten.
 
-The preview picture shows the original; the line below it shows the dimensions and file size of the copy before you save it. Photo metadata (EXIF) is not copied.
+Photo metadata (EXIF) is not copied.
+
+## Using it
+
+- **Compare:** the original is on the left, the result on the right. Scroll to zoom and drag to move; both sides move together. **Fit** shows the whole picture, and **100%** shows the result pixel for pixel.
+- The list above the left picture switches it between the original and a Lanczos version of the same size, to see what Sharp adds.
+- **Open…**, or dropping a file on the window, starts over with another image.
+- **Save** writes the copy and leaves the app open. Close the window when you are done.
+- **Save to** is the original's folder unless you pick another with **Browse…**. Your choice lasts until you close the app; **Same as original** undoes it.
+- **Cancel** stops a long upscale.
 
 ## Installing
 
