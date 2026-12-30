@@ -81,3 +81,7 @@ Start the app:
 If you chose B, that command works only while the other drive is mounted.
 
 The model comes from the [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) project (BSD-3-Clause) and is loaded with [Spandrel](https://github.com/chaiNNer-org/spandrel). Sharp does not accept CMYK images, and returns 16-bit grey images as 8-bit.
+
+## Licence
+
+[MIT](LICENSE). The libraries and the model file have their own licences.
