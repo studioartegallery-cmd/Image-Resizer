@@ -13,29 +13,71 @@ It is not an image editor, and it does not process folders or batches.
 - **Smaller:** longer side of 1600, 1280, 1024, 800, 640, 480, 320 or 160 pixels.
 - **Larger:** 2×, 3× or 4×, up to 16383 pixels on the longer side.
   - **Faithful (Lanczos):** standard resampling. It adds no invented detail.
-  - **Sharp (AI model):** uses the Real-ESRGAN x4plus model. It can look crisper, but it invents detail. *Experimental: not yet tested with the real model.*
+  - **Sharp (AI model):** uses the Real-ESRGAN x4plus model. It can look crisper, but it invents detail.
 - **Convert:** keep the original format, or save as PNG, WebP or JPEG.
 - Reads JPEG, PNG, WebP, TIFF, BMP and GIF (first frame only for animations).
 - Reduced copies are named `name_S`, enlarged copies `name_L`. Existing files are not overwritten.
 
 The preview picture shows the original; the line below it shows the dimensions and file size of the copy before you save it. Photo metadata (EXIF) is not copied.
 
-## Running it
+## Installing
 
-Requires Python 3 with [Pillow](https://pypi.org/project/pillow/) and [PySide6](https://pypi.org/project/PySide6/).
+These steps are for Linux. The app has been tried on Fedora 45 (KDE) only. You need Python 3.11 to 3.15 and git.
 
 ```bash
-python3 image_resizer.py photo.jpg
+git clone https://github.com/studioartegallery-cmd/Image-Resizer.git
+cd Image-Resizer
+```
+
+### Basic (without AI upscaling)
+
+Everything except Sharp needs only [Pillow](https://pypi.org/project/pillow/) and [PySide6](https://pypi.org/project/PySide6/).
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install pillow PySide6
+.venv/bin/python image_resizer.py photo.jpg
 ```
 
 Without a file name, the app opens a file chooser.
 
-## The Sharp option (optional)
+### With Sharp (AI upscaling)
 
-It stays greyed out until all of these are present:
+Sharp stays greyed out until the libraries and the model file below are present; the app downloads nothing by itself. It needs an NVIDIA card that PyTorch can use. It has been tested on an RTX 4060 Ti (8 GB) with driver 580; for an older driver or card, pick a suitable PyTorch build at [pytorch.org](https://pytorch.org/get-started/locally/). Allow about 6 GB of disk space, plus the download.
 
-- An NVIDIA graphics card that PyTorch can use.
-- The Python packages `torch`, `torchvision`, `spandrel` and `numpy`.
-- The model file [`RealESRGAN_x4plus.pth`](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth) in `~/.local/share/image-resizer/models/`. The app does not download it.
+The Python libraries and the model can live on another drive (formatted as ext4, btrfs or NTFS, not FAT or exFAT). Choose **one** of these two lines:
+
+```bash
+# A: on your main drive
+DATA="$HOME/.local/share/image-resizer"
+
+# B: on another drive (change the path to yours)
+DATA="/mnt/your-drive/image-resizer"
+```
+
+Then, in the same terminal, from the `Image-Resizer` folder:
+
+```bash
+mkdir -p "$DATA/models" "$DATA/tmp"
+python3 -m venv "$DATA/venv"
+TMPDIR="$DATA/tmp" "$DATA/venv/bin/pip" install --no-cache-dir pillow PySide6 numpy torch torchvision spandrel safetensors
+curl -L -o "$DATA/models/RealESRGAN_x4plus.pth" https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth
+rm -rf "$DATA/tmp"
+```
+
+**Only if you chose B**, link the folder to the place where the app looks for the model. The last command must not find an existing `image-resizer` folder there; if it does, move that folder away first.
+
+```bash
+mkdir -p ~/.local/share
+ln -sn "$DATA" ~/.local/share/image-resizer
+```
+
+Start the app:
+
+```bash
+~/.local/share/image-resizer/venv/bin/python image_resizer.py photo.jpg
+```
+
+If you chose B, that command works only while the other drive is mounted.
 
 The model comes from the [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) project (BSD-3-Clause) and is loaded with [Spandrel](https://github.com/chaiNNer-org/spandrel). Sharp does not accept CMYK images, and returns 16-bit grey images as 8-bit.
